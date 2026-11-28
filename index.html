@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="PaRemote">
+<meta name="theme-color" content="#0f1219">
+<meta name="referrer" content="no-referrer">
+<title>PaRemote — Kết nối</title>
+<style>
+  :root { --bg:#0f1219; --card:#171c27; --line:#262d3d; --text:#e9edf5; --muted:#8b94a8; --accent:#4f8cff; --red:#ff5a6a; --green:#2ecc71; color-scheme: dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin:0; min-height:100%; background:var(--bg); color:var(--text); font:15px/1.45 -apple-system,"Segoe UI",Roboto,sans-serif; }
+  main { max-width:420px; margin:0 auto; padding:max(28px, env(safe-area-inset-top)) 16px 32px; }
+  .brand { display:flex; align-items:center; gap:10px; font-weight:700; font-size:20px; margin-bottom:18px; }
+  .logo { width:34px; height:34px; border-radius:9px; background:var(--accent); display:grid; place-items:center; color:#fff; font-size:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:18px; padding:20px; }
+  label { display:block; color:var(--muted); font-size:13px; margin:14px 0 6px; }
+  label:first-child { margin-top:0; }
+  input { width:100%; background:#0b0e14; border:1px solid var(--line); border-radius:12px; color:var(--text); padding:12px 14px; font:inherit; font-size:17px; outline:none; }
+  input:focus { border-color:var(--accent); }
+  #id { font-size:26px; font-weight:700; letter-spacing:3px; text-align:center; }
+  #code { font-size:24px; letter-spacing:8px; text-align:center; }
+  button { width:100%; margin-top:18px; padding:14px; border:0; border-radius:12px; background:var(--accent); color:#fff; font:inherit; font-weight:700; font-size:16px; cursor:pointer; }
+  button:disabled { opacity:.6; }
+  #msg { min-height:22px; margin-top:12px; text-align:center; font-size:14px; }
+  .err { color:var(--red); } .ok { color:var(--green); }
+  h3 { font-size:13px; color:var(--muted); font-weight:600; margin:22px 4px 8px; text-transform:uppercase; letter-spacing:.5px; }
+  .recent { display:flex; flex-wrap:wrap; gap:8px; }
+  .recent a { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px 14px; color:var(--text); text-decoration:none; font-weight:600; letter-spacing:1px; }
+  .recent a small { display:block; color:var(--muted); font-weight:400; letter-spacing:0; font-size:12px; }
+  label.rem { display:flex; align-items:center; gap:8px; color:var(--text); font-size:14px; margin-top:14px; }
+  label.rem input { width:auto; }
+  .recent a.trusted { border-color:var(--accent); }
+  .recent .x { margin-left:8px; color:var(--muted); font-weight:400; }
+  .foot { color:var(--muted); font-size:12px; text-align:center; margin-top:26px; }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand"><div class="logo">▶</div> PaRemote</div>
+  <form id="f" class="card" autocomplete="on">
+    <label for="id">ID máy cần điều khiển</label>
+    <input id="id" inputmode="numeric" autocomplete="username" placeholder="123 456 789" maxlength="11" required>
+    <label for="pw">Mật khẩu</label>
+    <input id="pw" type="password" autocomplete="current-password" required>
+    <label for="code">Mã 2FA</label>
+    <input id="code" inputmode="numeric" autocomplete="one-time-code" placeholder="••••••" maxlength="7" required>
+    <label class="rem"><input id="remember" type="checkbox" checked> Ghi nhớ thiết bị này (lần sau bấm là vào, không cần mật khẩu, 2FA)</label>
+    <button id="go" type="submit">Kết nối</button>
+    <div id="msg"></div>
+  </form>
+  <div id="recentWrap" hidden>
+    <h3>Gần đây</h3>
+    <div class="recent" id="recent"></div>
+  </div>
+  <p class="foot">Kết nối được mã hóa đầu-cuối. Mật khẩu chỉ gửi thẳng tới máy của bạn.</p>
+</main>
+
+<!-- form gửi thẳng tới máy cần điều khiển (POST, không đưa mật khẩu lên URL) -->
+<form id="jump" method="post" hidden>
+  <input name="password"><input name="code"><input name="device"><input name="name"><input name="remember">
+</form>
+
+<script>
+"use strict";
+const RV_SERVER = "https://ntfy.sh", RV_ITER = 150000;
+const $ = (s) => document.querySelector(s);
+const enc = new TextEncoder();
+const fmt = (d) => d.replace(/\D/g, "").replace(/(\d{3})(?=\d)/g, "$1 ").trim();
+
+function msg(t, cls = "") { $("#msg").textContent = t; $("#msg").className = cls; }
+
+// điền sẵn ID từ link/QR (#id=...)
+const hashId = new URLSearchParams(location.hash.slice(1)).get("id");
+if (hashId) $("#id").value = fmt(hashId);
+$("#id").addEventListener("input", (e) => { e.target.value = fmt(e.target.value); });
+
+// danh sách máy gần đây (chỉ lưu ID + tên, không lưu mật khẩu)
+function loadRecent() { try { return JSON.parse(localStorage.getItem("pr_recent") || "[]"); } catch { return []; } }
+function saveRecent(id, host) {
+  const list = loadRecent().filter((r) => r.id !== id);
+  list.unshift({ id, host });
+  try { localStorage.setItem("pr_recent", JSON.stringify(list.slice(0, 6))); } catch {}
+}
+// thiết bị tin cậy: {id: {topic, key(hex), dev, host}} — không lưu mật khẩu
+function loadTrust() { try { return JSON.parse(localStorage.getItem("pr_trust") || "{}"); } catch { return {}; } }
+function saveTrust(t) { try { localStorage.setItem("pr_trust", JSON.stringify(t)); } catch {} }
+function forget(id) { const t = loadTrust(); delete t[id]; saveTrust(t); renderRecent(); }
+function renderRecent() {
+  const list = loadRecent(), trust = loadTrust();
+  $("#recentWrap").hidden = !list.length;
+  $("#recent").innerHTML = "";
+  for (const r of list) {
+    const a = document.createElement("a");
+    a.href = "#id=" + r.id;
+    a.textContent = (trust[r.id] ? "★ " : "") + fmt(r.id);
+    if (trust[r.id]) {
+      a.className = "trusted";
+      const x = document.createElement("span"); x.className = "x"; x.textContent = "✕"; x.title = "Quên thiết bị này";
+      x.onclick = (e) => { e.preventDefault(); e.stopPropagation(); forget(r.id); };
+      a.appendChild(x);
+    }
+    const s = document.createElement("small");
+    s.textContent = (r.host || "") + (trust[r.id] ? " · bấm để vào" : ""); a.appendChild(s);
+    a.onclick = (e) => {
+      e.preventDefault();
+      if (loadTrust()[r.id]) return quickConnect(r.id);
+      $("#id").value = fmt(r.id); $("#pw").focus();
+    };
+    $("#recent").appendChild(a);
+  }
+}
+const hex = (u8) => [...u8].map((b) => b.toString(16).padStart(2, "0")).join("");
+const unhex = (h) => Uint8Array.from(h.match(/../g), (x) => parseInt(x, 16));
+function newDevToken() {
+  return btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replace(/[+/=]/g, (c) => ({ "+": "-", "/": "_", "=": "" })[c]);
+}
+function deviceName() {
+  const ua = navigator.userAgent;
+  const os = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android"
+    : /Mac/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : "Thiết bị";
+  const model = (ua.match(/Android [\d.]+; ([^;)]+)/) || [])[1];
+  return [os, model && model !== "K" ? model : ""].filter(Boolean).join(" · ") + " (qua trang kết nối)";
+}
+function jump(url, fields) {
+  const j = $("#jump");
+  j.action = url.replace(/\/$/, "") + "/api/portal-login";
+  for (const k of ["password", "code", "device", "name", "remember"]) j[k].value = fields[k] || "";
+  j.submit();
+}
+// Thử địa chỉ LAN của máy (nhanh hơn nhiều so với đi qua Cloudflare). Chỉ dùng khi máy trả lời
+// đúng chữ ký HMAC bằng khóa bí mật -> không gửi mật khẩu nhầm cho thiết bị lạ cùng IP.
+async function pickLan(m, keyHex) {
+  const urls = (Array.isArray(m.lan) ? m.lan : []).filter((u) => /^https:\/\/[\d.]+:\d+$/.test(u));
+  if (!urls.length || !keyHex || localStorage.getItem("pr_nolan") === "1") return null;
+  const hk = await crypto.subtle.importKey("raw", unhex(keyHex), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const c = hex(crypto.getRandomValues(new Uint8Array(16)));
+  const want = hex(new Uint8Array(await crypto.subtle.sign("HMAC", hk, enc.encode("paremote-lan:" + c))));
+  const ctl = new AbortController(); setTimeout(() => ctl.abort(), 1500);
+  const tries = urls.map(async (u) => {
+    const r = await fetch(`${u}/api/lan-check?c=${c}`, { signal: ctl.signal, cache: "no-store" });
+    const j = await r.json();
+    if (j.sig !== want) throw new Error("sai máy");
+    return u;
+  });
+  try { const u = await Promise.any(tries); ctl.abort(); return u; } catch { return null; }
+}
+function lanHint(m) {
+  const u = Array.isArray(m.lan) && m.lan[0];
+  if (!u) return;
+  const p = document.createElement("p"); p.className = "foot"; p.id = "lanHint";
+  p.innerHTML = "Đang ở cùng mạng với máy tính? Mở <a target=_blank rel=noopener></a> một lần, chọn \"Nâng cao → Tiếp tục\" để cho phép chứng chỉ, rồi quay lại bấm Kết nối — lần sau sẽ tự đi đường LAN.";
+  const a = p.querySelector("a"); a.href = u; a.textContent = u; a.style.color = "var(--accent)";
+  document.getElementById("lanHint")?.remove(); $("main").appendChild(p);
+}
+async function go(m, keyHex, fields) {
+  const lan = await pickLan(m, keyHex).catch(() => null);
+  if (lan) { try { localStorage.removeItem("pr_lanhint"); } catch {}
+    msg(`Cùng mạng LAN với ${m.host || "máy"} — kết nối trực tiếp...`, "ok"); return jump(lan, fields); }
+  try { localStorage.setItem("pr_lanhint", JSON.stringify(m.lan || [])); } catch {}
+  jump(m.u, fields);
+}
+// gợi ý LAN cho lần sau (địa chỉ LAN lần trước)
+try { const l = JSON.parse(localStorage.getItem("pr_lanhint") || "[]"); if (l.length) lanHint({ lan: l }); } catch {}
+
+async function quickConnect(id) {
+  const t = loadTrust()[id];
+  msg("Đang tìm máy...");
+  try {
+    const key = await crypto.subtle.importKey("raw", unhex(t.key), "AES-GCM", false, ["decrypt"]);
+    const m = await findMachine(t.topic, key);
+    if (!m) { forget(id); $("#id").value = fmt(id); $("#pw").focus();
+      return msg("Không tìm thấy máy (có thể mật khẩu đã đổi). Nhập lại mật khẩu + 2FA.", "err"); }
+    if (m.off) return msg(`Máy đang tắt (lần cuối online ${new Date(m.ts * 1000).toLocaleString("vi-VN")})`, "err");
+    if (!/^https:\/\//.test(m.u)) return msg("Địa chỉ máy không hợp lệ", "err");
+    msg(`Đã tìm thấy ${m.host || "máy"} — đang vào...`, "ok");
+    await go(m, t.key, { device: t.dev });
+  } catch (err) { msg(err.message || "Lỗi kết nối", "err"); }
+}
+renderRecent();
+if ($("#id").value) $("#pw").focus(); else $("#id").focus();
+
+function b64urlToBytes(s) {
+  s = s.replace(/-/g, "+").replace(/_/g, "/"); while (s.length % 4) s += "=";
+  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+}
+
+async function derive(password, id) {
+  const base = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: enc.encode("paremote-id:" + id), iterations: RV_ITER }, base, 384));
+  const hex = [...bits.slice(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const key = await crypto.subtle.importKey("raw", bits.slice(16, 48), "AES-GCM", false, ["decrypt"]);
+  return { topic: "prm" + hex, key, keyHex: [...bits.slice(16, 48)].map((b) => b.toString(16).padStart(2, "0")).join("") };
+}
+
+async function findMachine(topic, key) {
+  const r = await fetch(`${RV_SERVER}/${topic}/json?poll=1&since=24h`, { cache: "no-store" });
+  if (!r.ok) throw new Error("Máy chủ tìm ID đang bận, thử lại sau");
+  const events = (await r.text()).split("\n").filter(Boolean).map((l) => JSON.parse(l))
+    .filter((e) => e.event === "message").reverse();
+  for (const ev of events) {
+    try {
+      const raw = b64urlToBytes(ev.message.trim());
+      const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.slice(0, 12), additionalData: enc.encode("paremote") }, key, raw.slice(12));
+      return JSON.parse(new TextDecoder().decode(pt));
+    } catch {}
+  }
+  return null;
+}
+
+$("#f").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const id = $("#id").value.replace(/\D/g, ""), pw = $("#pw").value, code = $("#code").value.replace(/\D/g, "");
+  if (id.length !== 9) return msg("ID gồm 9 chữ số", "err");
+  if (code.length !== 6) return msg("Mã 2FA gồm 6 chữ số", "err");
+  $("#go").disabled = true;
+  try {
+    msg("Đang tìm máy...");
+    const { topic, key, keyHex } = await derive(pw, id);
+    const m = await findMachine(topic, key);
+    if (!m) return msg("Không tìm thấy máy. Kiểm tra lại ID / mật khẩu, hoặc máy đang tắt.", "err");
+    if (m.off) return msg(`Máy đang tắt (lần cuối online ${new Date(m.ts * 1000).toLocaleString("vi-VN")})`, "err");
+    if (!/^https:\/\//.test(m.u)) return msg("Địa chỉ máy không hợp lệ", "err");
+    saveRecent(id, m.host);
+    msg(`Đã tìm thấy ${m.host || "máy"} — đang kết nối...`, "ok");
+    let dev = "";
+    if ($("#remember").checked) {
+      dev = newDevToken();
+      const t = loadTrust(); t[id] = { topic, key: keyHex, dev, host: m.host }; saveTrust(t);
+    }
+    await go(m, keyHex, { password: pw, code, device: dev, name: deviceName(), remember: dev ? "1" : "" });
+  } catch (err) {
+    msg(err.message || "Lỗi kết nối", "err");
+  } finally {
+    $("#go").disabled = false;
+  }
+});
+</script>
+</body>
+</html>
