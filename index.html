@@ -73,8 +73,10 @@ const fmt = (d) => d.replace(/\D/g, "").replace(/(\d{3})(?=\d)/g, "$1 ").trim();
 
 function msg(t, cls = "") { $("#msg").textContent = t; $("#msg").className = cls; }
 
-// điền sẵn ID từ link/QR (#id=...)
-const hashId = new URLSearchParams(location.hash.slice(1)).get("id");
+// điền sẵn ID từ link/QR (#id=...) hoặc tự kết nối lại (#auto=...)
+const hashParams = new URLSearchParams(location.hash.slice(1));
+const hashId = hashParams.get("id");
+const autoId = (hashParams.get("auto") || "").replace(/\D/g, "");
 if (hashId) $("#id").value = fmt(hashId);
 $("#id").addEventListener("input", (e) => { e.target.value = fmt(e.target.value); });
 
@@ -133,26 +135,30 @@ function jump(url, fields) {
 }
 // Thử địa chỉ LAN của máy (nhanh hơn nhiều so với đi qua Cloudflare). Chỉ dùng khi máy trả lời
 // đúng chữ ký HMAC bằng khóa bí mật -> không gửi mật khẩu nhầm cho thiết bị lạ cùng IP.
+function isPrivateLanUrl(u) {
+  return /^https:\/\/(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)\d{1,3}(\.\d{1,3}){0,2}:\d+$/.test(u)
+    && /^https:\/\/\d+\.\d+\.\d+\.\d+:\d+$/.test(u);
+}
 async function pickLan(m, keyHex) {
-  const urls = (Array.isArray(m.lan) ? m.lan : []).filter((u) => /^https:\/\/[\d.]+:\d+$/.test(u));
+  const urls = (Array.isArray(m.lan) ? m.lan : []).filter(isPrivateLanUrl);
   if (!urls.length || !keyHex || localStorage.getItem("pr_nolan") === "1") return null;
   const hk = await crypto.subtle.importKey("raw", unhex(keyHex), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const c = hex(crypto.getRandomValues(new Uint8Array(16)));
   const want = hex(new Uint8Array(await crypto.subtle.sign("HMAC", hk, enc.encode("paremote-lan:" + c))));
-  const ctl = new AbortController(); setTimeout(() => ctl.abort(), 1500);
+  const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 2000);
   const tries = urls.map(async (u) => {
     const r = await fetch(`${u}/api/lan-check?c=${c}`, { signal: ctl.signal, cache: "no-store" });
     const j = await r.json();
-    if (j.sig !== want) throw new Error("sai máy");
+    if (!j.ok || j.sig !== want) throw new Error("sai máy");
     return u;
   });
-  try { const u = await Promise.any(tries); ctl.abort(); return u; } catch { return null; }
+  try { const u = await Promise.any(tries); ctl.abort(); return u; } catch { return null; } finally { clearTimeout(timer); }
 }
 function lanHint(m) {
-  const u = Array.isArray(m.lan) && m.lan[0];
+  const u = (Array.isArray(m.lan) ? m.lan : []).find(isPrivateLanUrl);
   if (!u) return;
   const p = document.createElement("p"); p.className = "foot"; p.id = "lanHint";
-  p.innerHTML = "Đang ở cùng mạng với máy tính? Mở <a target=_blank rel=noopener></a> một lần, chọn \"Nâng cao → Tiếp tục\" để cho phép chứng chỉ, rồi quay lại bấm Kết nối — lần sau sẽ tự đi đường LAN.";
+  p.innerHTML = "Đang ở cùng mạng LAN với máy tính? Mở trực tiếp <a target=_blank rel=noopener></a> một lần, chọn \"Nâng cao → Tiếp tục\" để cho phép chứng chỉ tự ký. Từ lần sau sẽ tự đi đường LAN siêu mượt.";
   const a = p.querySelector("a"); a.href = u; a.textContent = u; a.style.color = "var(--accent)";
   document.getElementById("lanHint")?.remove(); $("main").appendChild(p);
 }
@@ -168,7 +174,16 @@ try { const l = JSON.parse(localStorage.getItem("pr_lanhint") || "[]"); if (l.le
 
 async function quickConnect(id) {
   const t = loadTrust()[id];
+  if (!t) return;
   msg("Đang tìm máy...");
+  // Thử nhanh địa chỉ LAN đã lưu trước khi chờ ntfy.sh
+  if (Array.isArray(t.lan) && t.lan.length) {
+    const fastLan = await pickLan({ lan: t.lan }, t.key).catch(() => null);
+    if (fastLan) {
+      msg(`Cùng mạng LAN với ${t.host || "máy"} — đang vào...`, "ok");
+      return jump(fastLan, { device: t.dev });
+    }
+  }
   try {
     const key = await crypto.subtle.importKey("raw", unhex(t.key), "AES-GCM", false, ["decrypt"]);
     const m = await findMachine(t.topic, key);
@@ -176,12 +191,19 @@ async function quickConnect(id) {
       return msg("Không tìm thấy máy (có thể mật khẩu đã đổi). Nhập lại mật khẩu + 2FA.", "err"); }
     if (m.off) return msg(`Máy đang tắt (lần cuối online ${new Date(m.ts * 1000).toLocaleString("vi-VN")})`, "err");
     if (!/^https:\/\//.test(m.u)) return msg("Địa chỉ máy không hợp lệ", "err");
+    // Cập nhật LAN mới nhất vào thiết bị tin cậy
+    const trustAll = loadTrust();
+    if (trustAll[id]) { trustAll[id].lan = m.lan || []; trustAll[id].host = m.host || trustAll[id].host; saveTrust(trustAll); }
     msg(`Đã tìm thấy ${m.host || "máy"} — đang vào...`, "ok");
     await go(m, t.key, { device: t.dev });
   } catch (err) { msg(err.message || "Lỗi kết nối", "err"); }
 }
 renderRecent();
-if ($("#id").value) $("#pw").focus(); else $("#id").focus();
+if (autoId && loadTrust()[autoId]) {
+  history.replaceState(null, "", "#id=" + autoId);
+  $("#id").value = fmt(autoId);
+  quickConnect(autoId);
+} else if ($("#id").value) $("#pw").focus(); else $("#id").focus();
 
 function b64urlToBytes(s) {
   s = s.replace(/-/g, "+").replace(/_/g, "/"); while (s.length % 4) s += "=";
@@ -230,7 +252,7 @@ $("#f").addEventListener("submit", async (e) => {
     let dev = "";
     if ($("#remember").checked) {
       dev = newDevToken();
-      const t = loadTrust(); t[id] = { topic, key: keyHex, dev, host: m.host }; saveTrust(t);
+      const t = loadTrust(); t[id] = { topic, key: keyHex, dev, host: m.host, lan: m.lan || [] }; saveTrust(t);
     }
     await go(m, keyHex, { password: pw, code, device: dev, name: deviceName(), remember: dev ? "1" : "" });
   } catch (err) {
