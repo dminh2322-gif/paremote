@@ -162,11 +162,33 @@ function lanHint(m) {
   const a = p.querySelector("a"); a.href = u; a.textContent = u; a.style.color = "var(--accent)";
   document.getElementById("lanHint")?.remove(); $("main").appendChild(p);
 }
+async function checkReachable(url) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 5000);
+  try {
+    await fetch(`${url.replace(/\/$/, "")}/api/lan-check?c=probe000000000000`, {
+      signal: ctl.signal, cache: "no-store"
+    });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 async function go(m, keyHex, fields) {
   const lan = await pickLan(m, keyHex).catch(() => null);
   if (lan) { try { localStorage.removeItem("pr_lanhint"); } catch {}
     msg(`Cùng mạng LAN với ${m.host || "máy"} — kết nối trực tiếp...`, "ok"); return jump(lan, fields); }
   try { localStorage.setItem("pr_lanhint", JSON.stringify(m.lan || [])); } catch {}
+  lanHint(m);
+  msg("Đang kiểm tra đường truyền Internet...");
+  if (!(await checkReachable(m.u))) {
+    const lanUrl = (Array.isArray(m.lan) ? m.lan : []).find(isPrivateLanUrl);
+    return msg(lanUrl
+      ? `Địa chỉ Internet của máy tính chưa sẵn sàng (DNS chưa cập nhật). Nếu đang ở cùng mạng, hãy mở trực tiếp ${lanUrl} ở bên dưới.`
+      : "Địa chỉ Internet của máy tính chưa sẵn sàng (DNS chưa cập nhật hoặc tunnel đang khởi động lại). Vui lòng thử lại sau ít giây.", "err");
+  }
   jump(m.u, fields);
 }
 // gợi ý LAN cho lần sau (địa chỉ LAN lần trước)
